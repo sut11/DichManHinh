@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dịch Màn Hình</string>
+    <string name="service_name">Dịch Màn Hình - tự dịch sang tiếng Việt</string>
+    <string name="service_description">Đọc chữ đang hiện trên màn hình, tự nhận ra ngôn ngữ và hiện bản dịch tiếng Việt đè lên đúng chỗ đó khi bạn lướt. Chữ được gửi tới Google Dịch để dịch. Ô nhập liệu và mật khẩu không bị đọc.</string>
+</resources>
