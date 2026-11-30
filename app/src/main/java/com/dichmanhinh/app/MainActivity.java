@@ -44,9 +44,7 @@ public class MainActivity extends Activity {
                         + "2. Tìm \"Dịch Màn Hình\" trong danh sách (có thể nằm trong mục \"Ứng dụng đã tải xuống\"), bật lên và bấm Đồng ý.\n\n"
                         + "Nếu nút bật bị mờ hoặc báo \"Cài đặt bị hạn chế\": bấm nút \"Thông tin ứng dụng\" → "
                         + "bấm dấu ⋮ ở góc trên → \"Cho phép cài đặt bị hạn chế\", rồi làm lại bước 1.\n\n"
-                        + "Khi đang dùng: bấm nút tròn \"VI\" để tắt/bật dịch, giữ và kéo để dời chỗ nút.\n\n"
-                        + "Máy Xiaomi: vào Thông tin ứng dụng → Tiết kiệm pin → chọn \"Không hạn chế\" "
-                        + "để app không bị tắt ngầm.\n\n"
+                        + "Khi đang dùng: bấm nút tròn \"VI\" để tạm dừng/tiếp tục dịch, kéo để dời chỗ nút, GIỮ LÂU để tắt hẳn app (không chạy ngầm, không tốn pin). Muốn bật lại nhanh: bật \"Phím tắt dành cho Dịch Màn Hình\" trong Trợ năng.\n\n"
                         + "Lưu ý: chữ trên màn hình được gửi tới Google Dịch để dịch. App không đọc ô nhập liệu và mật khẩu. "
                         + "Chữ nằm trong hình ảnh hoặc trong game thường không dịch được.",
                 15, false));

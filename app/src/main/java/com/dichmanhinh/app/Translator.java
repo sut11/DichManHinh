@@ -34,6 +34,8 @@ final class Translator {
                     + "ạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ"
                     + "ẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ]");
 
+    private static final Pattern NON_LATIN = Pattern.compile("[\\p{L}&&[^\\p{IsLatin}]]");
+
     private static final Pattern HAS_LETTER = Pattern.compile("\\p{L}.*\\p{L}|\\p{IsIdeographic}");
     private static final Pattern URL_LIKE = Pattern.compile("^(https?://|www\\.)\\S+$|^\\S+\\.(com|net|org|vn)(/\\S*)?$");
 
@@ -46,8 +48,28 @@ final class Translator {
         if (t.length() < 2) return false;
         if (!HAS_LETTER.matcher(t).find()) return false;     // chỉ có số, ký hiệu
         if (URL_LIKE.matcher(t).matches()) return false;      // đường link
-        if (VIETNAMESE.matcher(t).find()) return false;       // đã là tiếng Việt
+        if (mostlyVietnamese(t)) return false;                // đã là tiếng Việt
         return true;
+    }
+
+    /**
+     * Chỉ coi là tiếng Việt khi phần lớn các chữ có dấu tiếng Việt.
+     * (Tin nhắn Telegram/Messenger thường kèm "Đã xem", tên người Việt... nên không
+     * được bỏ qua cả đoạn chỉ vì có vài chữ tiếng Việt.)
+     */
+    static boolean mostlyVietnamese(String t) {
+        // Có chữ không phải La-tinh (Trung, Hàn, Nhật, Nga, Thái, Ả Rập...) thì chắc chắn cần dịch.
+        if (NON_LATIN.matcher(t).find()) return false;
+        String[] words = t.split("[\\s\\p{Punct}]+");
+        int letterWords = 0, viWords = 0;
+        for (String w : words) {
+            if (w.isEmpty() || !w.matches(".*\\p{L}.*")) continue;
+            letterWords++;
+            if (VIETNAMESE.matcher(w).find()) viWords++;
+        }
+        if (letterWords == 0) return false;
+        // Câu tiếng Việt thật có khoảng 40-70% chữ mang dấu riêng của tiếng Việt.
+        return viWords * 100 >= letterWords * 35;
     }
 
     /** Gọi mạng, chạy ở luồng nền. */

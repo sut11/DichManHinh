@@ -74,7 +74,8 @@ public class TranslateService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        enabled = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ENABLED, true);
+        // Mỗi lần bật app (bằng phím tắt hoặc trong Trợ năng) là dịch ngay.
+        enabled = true;
         addOverlay();
         addBubble();
         schedule(CHANGE_SETTLE_MS);
@@ -148,7 +149,7 @@ public class TranslateService extends AccessibilityService {
         for (AccessibilityNodeInfo root : roots) {
             CharSequence pkg = root.getPackageName();
             if (pkg != null && getPackageName().contentEquals(pkg)) continue;
-            collect(root, items, screen, 0);
+            collect(root, items, screen, 0, null);
         }
         current = items;
 
@@ -174,27 +175,34 @@ public class TranslateService extends AccessibilityService {
 
     private final Runnable redraw = this::draw;
 
-    private void collect(AccessibilityNodeInfo node, List<Item> out, Rect screen, int depth) {
+    /**
+     * @param taken chữ đã lấy ở node cha (để không dịch trùng phần con nằm bên trong).
+     */
+    private void collect(AccessibilityNodeInfo node, List<Item> out, Rect screen, int depth, String taken) {
         if (node == null || depth > 60 || out.size() >= MAX_ITEMS) return;
         if (!node.isVisibleToUser()) return;
         if (node.isEditable() || node.isPassword()) return;   // không đụng ô nhập, mật khẩu
 
+        // Nhiều app (Telegram, Messenger...) tự vẽ tin nhắn và chỉ đưa nội dung qua
+        // "mô tả" (content description) của khung tin nhắn, nên lấy cả mô tả.
         CharSequence cs = node.getText();
-        if ((cs == null || cs.length() == 0) && node.getChildCount() == 0) {
-            cs = node.getContentDescription();
-        }
+        if (cs == null || cs.length() == 0) cs = node.getContentDescription();
+
+        String mine = taken;
         if (cs != null) {
             String text = cs.toString().trim();
-            if (Translator.worthTranslating(text)) {
+            boolean dup = taken != null && taken.contains(text);
+            if (!dup && Translator.worthTranslating(text)) {
                 Rect b = new Rect();
                 node.getBoundsInScreen(b);
                 if (b.width() > 20 && b.height() > 10 && b.intersect(screen)) {
                     out.add(new Item(text, b));
+                    mine = text;
                 }
             }
         }
         for (int i = 0; i < node.getChildCount(); i++) {
-            collect(node.getChild(i), out, screen, depth + 1);
+            collect(node.getChild(i), out, screen, depth + 1, mine);
         }
     }
 
@@ -291,7 +299,15 @@ public class TranslateService extends AccessibilityService {
         bubble.setOnTouchListener(new View.OnTouchListener() {
             float downX, downY;
             int startX, startY;
-            boolean moved;
+            boolean moved, longPressed;
+
+            // Giữ lâu nút VI = tắt hẳn app (dịch vụ Trợ năng tự tắt, không chạy ngầm nữa).
+            final Runnable longPress = () -> {
+                longPressed = true;
+                android.widget.Toast.makeText(TranslateService.this,
+                        "Đã tắt Dịch Màn Hình", android.widget.Toast.LENGTH_SHORT).show();
+                disableSelf();
+            };
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
@@ -302,17 +318,27 @@ public class TranslateService extends AccessibilityService {
                         startX = bubbleLp.x;
                         startY = bubbleLp.y;
                         moved = false;
+                        longPressed = false;
+                        main.postDelayed(longPress, 900);
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
-                        if (Math.abs(dx) > 10 * d || Math.abs(dy) > 10 * d) moved = true;
+                        if (Math.abs(dx) > 10 * d || Math.abs(dy) > 10 * d) {
+                            moved = true;
+                            main.removeCallbacks(longPress);
+                        }
                         if (moved) {
                             bubbleLp.x = startX + (int) dx;
                             bubbleLp.y = startY + (int) dy;
                             wm.updateViewLayout(bubble, bubbleLp);
                         }
                         return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        main.removeCallbacks(longPress);
+                        return true;
                     case MotionEvent.ACTION_UP:
+                        main.removeCallbacks(longPress);
+                        if (longPressed) return true;
                         if (moved) {
                             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                                     .putInt("bx", bubbleLp.x).putInt("by", bubbleLp.y).apply();
