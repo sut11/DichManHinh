@@ -10,8 +10,8 @@ android {
         applicationId = "com.dichmanhinh.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
         // Chỉ giữ bản cho điện thoại thật (bỏ x86 dành cho máy ảo) để file .apk nhẹ hơn.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }

@@ -80,6 +80,8 @@ public class TranslateService extends AccessibilityService {
     private boolean enabled = true;     // đang dịch hay tạm dừng
     private boolean imageMode = false;  // có dịch chữ trong ảnh không
     private boolean shotBusy = false;
+    private boolean capturing = false;  // đang chờ chụp màn hình: chưa được vẽ bản dịch
+    private boolean shotErrorShown = false;
     private int scanId = 0;             // tăng mỗi lần màn hình đổi, để bỏ kết quả cũ
 
     private List<Item> textItems = new ArrayList<>();
@@ -154,8 +156,11 @@ public class TranslateService extends AccessibilityService {
         textItems = scanText();
         requestTranslations(textItems);
         if (imageMode) {
+            // Chụp màn hình khi chưa có bản dịch nào đè lên, nếu không sẽ che mất chữ trong ảnh.
             imageItems = new ArrayList<>();
-            draw();
+            capturing = true;
+            main.removeCallbacks(redraw);
+            if (overlay != null) overlay.removeAllViews();
             scanImage(scanId);
         } else {
             imageItems = new ArrayList<>();
@@ -207,7 +212,11 @@ public class TranslateService extends AccessibilityService {
             if (!dup && Translator.worthTranslating(text)) {
                 Rect b = new Rect();
                 node.getBoundsInScreen(b);
-                if (b.width() > 20 && b.height() > 10 && b.intersect(screen)) {
+                long screenArea = (long) screen.width() * screen.height();
+                if (b.width() > 20 && b.height() > 10 && b.intersect(screen)
+                        // Bỏ các khung to (cả trang truyện, cả ảnh, khung web có tiêu đề):
+                        // dịch đè lên sẽ che hết màn hình.
+                        && (long) b.width() * b.height() * 100 < screenArea * 30) {
                     out.add(new Item(text, b, false));
                     mine = text;
                 }
@@ -220,15 +229,17 @@ public class TranslateService extends AccessibilityService {
 
     /** Chụp màn hình (đã giấu bản dịch) rồi nhận dạng chữ trong ảnh. */
     private void scanImage(int id) {
-        if (Build.VERSION.SDK_INT < 30) return;
+        if (Build.VERSION.SDK_INT < 30) { shotDone(id); return; }
         if (shotBusy) { schedule(400); return; }
         shotBusy = true;
-        // Chờ 1 nhịp cho lớp bản dịch biến mất hẳn khỏi màn hình rồi mới chụp.
+        // Chờ vài nhịp cho lớp bản dịch biến mất hẳn khỏi màn hình rồi mới chụp.
         main.postDelayed(() -> {
             try {
                 takeScreenshot(Display.DEFAULT_DISPLAY, shotExec, new TakeScreenshotCallback() {
                     @Override
                     public void onSuccess(ScreenshotResult result) {
+                        // Đã chụp xong: vẽ lại bản dịch chữ thường ngay, khỏi chờ nhận dạng ảnh.
+                        main.post(() -> shotDone(id));
                         Bitmap bmp = null;
                         try (HardwareBuffer hb = result.getHardwareBuffer()) {
                             Bitmap hw = Bitmap.wrapHardwareBuffer(hb, result.getColorSpace());
@@ -248,14 +259,29 @@ public class TranslateService extends AccessibilityService {
                             // Bị giới hạn tần suất chụp: thử lại chút nữa.
                             if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && id == scanId) {
                                 schedule(400);
+                            } else {
+                                if (!shotErrorShown) {
+                                    shotErrorShown = true;
+                                    Toast.makeText(TranslateService.this,
+                                            "Không chụp được màn hình để đọc chữ trong ảnh (mã " + errorCode
+                                                    + "). Thử tắt rồi bật lại app trong Trợ năng.",
+                                            Toast.LENGTH_LONG).show();
+                                }
+                                shotDone(id);
                             }
                         });
                     }
                 });
             } catch (Exception e) {
                 shotBusy = false;
+                shotDone(id);
             }
-        }, 80);
+        }, 150);
+    }
+
+    private void shotDone(int id) {
+        capturing = false;
+        if (id == scanId) draw();
     }
 
     private void onShot(int id, Bitmap shot) {
@@ -318,7 +344,7 @@ public class TranslateService extends AccessibilityService {
     // ---------------------------------------------------------------- vẽ
 
     private void draw() {
-        if (overlay == null || !enabled) return;
+        if (overlay == null || !enabled || capturing) return;
         overlay.removeAllViews();
         int[] origin = new int[2];
         overlay.getLocationOnScreen(origin);
@@ -508,6 +534,7 @@ public class TranslateService extends AccessibilityService {
 
     private void togglePause() {
         enabled = !enabled;
+        capturing = false;
         updateButtons();
         if (enabled) schedule(100); else clearOverlay();
     }
@@ -518,6 +545,7 @@ public class TranslateService extends AccessibilityService {
             return;
         }
         imageMode = !imageMode;
+        capturing = false;
         if (imageMode && !enabled) enabled = true;
         updateButtons();
         Toast.makeText(this, imageMode
