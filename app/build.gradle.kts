@@ -12,6 +12,8 @@ android {
         targetSdk = 34
         versionCode = 3
         versionName = "1.2"
+        // Chỉ giữ bản cho điện thoại thật (bỏ x86 dành cho máy ảo) để file .apk nhẹ hơn.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     buildTypes {
