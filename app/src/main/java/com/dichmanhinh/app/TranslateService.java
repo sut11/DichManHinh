@@ -82,6 +82,7 @@ public class TranslateService extends AccessibilityService {
     private boolean shotBusy = false;
     private boolean capturing = false;  // đang chờ chụp màn hình: chưa được vẽ bản dịch
     private boolean shotErrorShown = false;
+    private long shotStartedAt = 0;
     private int scanId = 0;             // tăng mỗi lần màn hình đổi, để bỏ kết quả cũ
 
     private List<Item> textItems = new ArrayList<>();
@@ -230,8 +231,17 @@ public class TranslateService extends AccessibilityService {
     /** Chụp màn hình (đã giấu bản dịch) rồi nhận dạng chữ trong ảnh. */
     private void scanImage(int id) {
         if (Build.VERSION.SDK_INT < 30) { shotDone(id); return; }
-        if (shotBusy) { schedule(400); return; }
+        if (shotBusy) {
+            // Lần chụp/nhận dạng trước bị treo quá lâu: bỏ qua nó, không để app đứng luôn.
+            if (System.currentTimeMillis() - shotStartedAt > 6000) {
+                shotBusy = false;
+            } else {
+                schedule(400);
+                return;
+            }
+        }
         shotBusy = true;
+        shotStartedAt = System.currentTimeMillis();
         // Chờ vài nhịp cho lớp bản dịch biến mất hẳn khỏi màn hình rồi mới chụp.
         main.postDelayed(() -> {
             try {
@@ -290,9 +300,15 @@ public class TranslateService extends AccessibilityService {
             if (shot != null) shot.recycle();
             return;
         }
-        if (ocr == null) ocr = new OcrHelper();
         final Rect bubbleRect = bubbleRect();
         final List<Item> texts = textItems;
+        try {
+            if (ocr == null) ocr = new OcrHelper();
+        } catch (Throwable t) {
+            shotBusy = false;
+            shot.recycle();
+            return;
+        }
         ocr.recognize(shot, blocks -> {
             shotBusy = false;
             if (id != scanId) return;   // màn hình đã đổi trong lúc nhận dạng
@@ -321,24 +337,66 @@ public class TranslateService extends AccessibilityService {
 
     // ---------------------------------------------------------------- dịch
 
+    // Khi Google tạm chặn vì gọi nhiều: nghỉ một lúc rồi mới gọi lại (đỡ bị chặn lâu hơn).
+    private volatile long blockedUntil = 0;
+    private volatile long backoffMs = 5000;
+    private boolean blockToastShown = false;
+    // Câu dịch lỗi: chờ một lúc mới thử lại, khỏi gọi liên tục mỗi lần quét.
+    private final LruCache<String, Long> failedAt = new LruCache<>(500);
+
     private void requestTranslations(List<Item> items) {
-        for (Item it : items) {
-            if (cache.get(it.text) == null && pending.add(it.text)) {
-                final String text = it.text;
-                pool.execute(() -> {
-                    Translator.Result r = Translator.translate(text);
-                    pending.remove(text);
-                    if (r != null) {
-                        cache.put(text, r.text == null ? "" : r.text);
-                        main.post(() -> {
-                            // Có bản dịch mới: vẽ lại (gộp nhiều lần thành một).
-                            main.removeCallbacks(redraw);
-                            main.postDelayed(redraw, 120);
-                        });
-                    }
-                });
-            }
+        long now = System.currentTimeMillis();
+        if (now < blockedUntil) {
+            schedule(blockedUntil - now + 200);   // hết thời gian nghỉ thì tự quét & dịch lại
+            return;
         }
+        List<String> todo = new ArrayList<>();
+        for (Item it : items) {
+            if (cache.get(it.text) != null) continue;
+            Long f = failedAt.get(it.text);
+            if (f != null && now - f < 10000) continue;
+            if (pending.add(it.text)) todo.add(it.text);
+        }
+        if (todo.isEmpty()) return;
+
+        // Gửi cả nhóm câu trong một lần gọi thay vì mỗi câu một lần.
+        for (List<String> group : Translator.chunk(todo)) {
+            pool.execute(() -> {
+                boolean limited = false;
+                java.util.Map<String, String> res = null;
+                try {
+                    res = Translator.translateBatch(group);
+                    backoffMs = 5000;
+                } catch (Translator.RateLimited r) {
+                    limited = true;
+                }
+                long t = System.currentTimeMillis();
+                for (String s : group) {
+                    String v = res == null ? null : res.get(s);
+                    if (v != null) cache.put(s, v); else failedAt.put(s, t);
+                    pending.remove(s);
+                }
+                final boolean wasLimited = limited;
+                main.post(() -> {
+                    if (wasLimited) onRateLimited();
+                    // Có bản dịch mới: vẽ lại (gộp nhiều lần thành một).
+                    main.removeCallbacks(redraw);
+                    main.postDelayed(redraw, 120);
+                });
+            });
+        }
+    }
+
+    private void onRateLimited() {
+        blockedUntil = System.currentTimeMillis() + backoffMs;
+        backoffMs = Math.min(backoffMs * 2, 120000);
+        failedAt.evictAll();   // hết giờ nghỉ thì thử lại tất cả
+        if (!blockToastShown) {
+            blockToastShown = true;
+            Toast.makeText(this, "Google Dịch đang tạm giới hạn, app sẽ tự thử lại sau ít giây",
+                    Toast.LENGTH_SHORT).show();
+        }
+        schedule(blockedUntil - System.currentTimeMillis() + 200);
     }
 
     // ---------------------------------------------------------------- vẽ

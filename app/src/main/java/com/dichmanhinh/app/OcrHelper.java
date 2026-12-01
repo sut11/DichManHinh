@@ -46,10 +46,17 @@ final class OcrHelper {
             TextRecognition.getClient(new JapaneseTextRecognizerOptions.Builder().build());
 
     void recognize(Bitmap bitmap, Callback cb) {
-        InputImage img = InputImage.fromBitmap(bitmap, 0);
-        Task<Text> tk = korean.process(img);
-        Task<Text> tc = chinese.process(img);
-        Task<Text> tj = japanese.process(img);
+        Task<Text> tk, tc, tj;
+        try {
+            InputImage img = InputImage.fromBitmap(bitmap, 0);
+            tk = korean.process(img);
+            tc = chinese.process(img);
+            tj = japanese.process(img);
+        } catch (Throwable t) {
+            bitmap.recycle();
+            cb.onResult(new ArrayList<>());
+            return;
+        }
         Tasks.whenAllComplete(tk, tc, tj).addOnCompleteListener(all -> {
             Text best = null;
             int bestScore = -1;
