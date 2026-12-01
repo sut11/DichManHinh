@@ -3,16 +3,19 @@ package com.dichmanhinh.app;
 import android.accessibilityservice.AccessibilityService;
 import android.annotation.SuppressLint;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.util.LruCache;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -21,7 +24,9 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -34,11 +39,13 @@ import java.util.concurrent.Executors;
 /**
  * Dịch vụ Trợ năng: mỗi khi màn hình đứng yên sau khi lướt, đọc các đoạn chữ đang hiện,
  * dịch sang tiếng Việt và vẽ bản dịch đè lên đúng chỗ.
+ *
+ * Chế độ ẢNH (truyện tranh, ảnh, game): chụp màn hình, nhận dạng chữ trong ảnh ngay trên máy,
+ * rồi dịch từng khung chữ.
  */
 public class TranslateService extends AccessibilityService {
 
     static final String PREFS = "dich";
-    static final String KEY_ENABLED = "enabled";
 
     private static final long SCROLL_SETTLE_MS = 350;
     private static final long CHANGE_SETTLE_MS = 600;
@@ -48,36 +55,47 @@ public class TranslateService extends AccessibilityService {
     private static final class Item {
         final String text;
         final Rect bounds;
+        final boolean fromImage;
 
-        Item(String text, Rect bounds) {
+        Item(String text, Rect bounds, boolean fromImage) {
             this.text = text;
             this.bounds = bounds;
+            this.fromImage = fromImage;
         }
     }
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
+    private final ExecutorService shotExec = Executors.newSingleThreadExecutor();
     // Bộ nhớ đệm: chữ gốc -> bản dịch ("" nghĩa là không cần hiện).
     private final LruCache<String, String> cache = new LruCache<>(3000);
     private final Set<String> pending = Collections.synchronizedSet(new HashSet<>());
 
     private WindowManager wm;
     private FrameLayout overlay;
-    private TextView bubble;
+    private LinearLayout bubbles;
+    private TextView btnVi, btnImg;
     private WindowManager.LayoutParams bubbleLp;
-    private boolean enabled = true;
-    private List<Item> current = new ArrayList<>();
 
-    private final Runnable refresh = this::scanAndDraw;
+    private boolean enabled = true;     // đang dịch hay tạm dừng
+    private boolean imageMode = false;  // có dịch chữ trong ảnh không
+    private boolean shotBusy = false;
+    private int scanId = 0;             // tăng mỗi lần màn hình đổi, để bỏ kết quả cũ
+
+    private List<Item> textItems = new ArrayList<>();
+    private List<Item> imageItems = new ArrayList<>();
+    private OcrHelper ocr;
+
+    private final Runnable refresh = this::scan;
+    private final Runnable redraw = this::draw;
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        // Mỗi lần bật app (bằng phím tắt hoặc trong Trợ năng) là dịch ngay.
-        enabled = true;
+        enabled = true;   // bật app là dịch ngay
         addOverlay();
-        addBubble();
+        addBubbles();
         schedule(CHANGE_SETTLE_MS);
     }
 
@@ -93,7 +111,7 @@ public class TranslateService extends AccessibilityService {
             case AccessibilityEvent.TYPE_VIEW_SCROLLED:
                 // Đang lướt: giấu bản dịch cũ (vị trí đã sai), lướt xong mới vẽ lại.
                 clearOverlay();
-                schedule(SCROLL_SETTLE_MS);
+                schedule(imageMode ? SCROLL_SETTLE_MS + 250 : SCROLL_SETTLE_MS);
                 break;
             case AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED:
             case AccessibilityEvent.TYPE_WINDOWS_CHANGED:
@@ -101,7 +119,8 @@ public class TranslateService extends AccessibilityService {
                 schedule(CHANGE_SETTLE_MS);
                 break;
             case AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED:
-                schedule(CHANGE_SETTLE_MS);
+                // Ở chế độ ảnh không quét lại khi nội dung nhích nhẹ (đỡ tốn pin, đỡ nháy).
+                if (!imageMode) schedule(CHANGE_SETTLE_MS);
                 break;
             default:
                 break;
@@ -115,8 +134,10 @@ public class TranslateService extends AccessibilityService {
     public void onDestroy() {
         main.removeCallbacksAndMessages(null);
         pool.shutdownNow();
+        shotExec.shutdownNow();
+        if (ocr != null) ocr.close();
         try { if (overlay != null) wm.removeView(overlay); } catch (Exception ignored) {}
-        try { if (bubble != null) wm.removeView(bubble); } catch (Exception ignored) {}
+        try { if (bubbles != null) wm.removeView(bubbles); } catch (Exception ignored) {}
         super.onDestroy();
     }
 
@@ -125,13 +146,26 @@ public class TranslateService extends AccessibilityService {
         main.postDelayed(refresh, delay);
     }
 
-    // ---------------------------------------------------------------- đọc chữ
+    // ---------------------------------------------------------------- quét màn hình
 
-    private void scanAndDraw() {
+    private void scan() {
         if (!enabled) return;
+        scanId++;
+        textItems = scanText();
+        requestTranslations(textItems);
+        if (imageMode) {
+            imageItems = new ArrayList<>();
+            draw();
+            scanImage(scanId);
+        } else {
+            imageItems = new ArrayList<>();
+            draw();
+        }
+    }
+
+    private List<Item> scanText() {
         List<Item> items = new ArrayList<>();
         Rect screen = screenRect();
-
         List<AccessibilityNodeInfo> roots = new ArrayList<>();
         try {
             for (AccessibilityWindowInfo w : getWindows()) {
@@ -145,35 +179,13 @@ public class TranslateService extends AccessibilityService {
             AccessibilityNodeInfo r = getRootInActiveWindow();
             if (r != null) roots.add(r);
         }
-
         for (AccessibilityNodeInfo root : roots) {
             CharSequence pkg = root.getPackageName();
             if (pkg != null && getPackageName().contentEquals(pkg)) continue;
             collect(root, items, screen, 0, null);
         }
-        current = items;
-
-        for (Item it : items) {
-            if (cache.get(it.text) == null && pending.add(it.text)) {
-                final String text = it.text;
-                pool.execute(() -> {
-                    Translator.Result r = Translator.translate(text);
-                    pending.remove(text);
-                    if (r != null) {
-                        cache.put(text, r.text == null ? "" : r.text);
-                        main.post(() -> {
-                            // Có bản dịch mới: vẽ lại (gộp nhiều lần thành một).
-                            main.removeCallbacks(redraw);
-                            main.postDelayed(redraw, 120);
-                        });
-                    }
-                });
-            }
-        }
-        draw();
+        return items;
     }
-
-    private final Runnable redraw = this::draw;
 
     /**
      * @param taken chữ đã lấy ở node cha (để không dịch trùng phần con nằm bên trong).
@@ -196,13 +208,110 @@ public class TranslateService extends AccessibilityService {
                 Rect b = new Rect();
                 node.getBoundsInScreen(b);
                 if (b.width() > 20 && b.height() > 10 && b.intersect(screen)) {
-                    out.add(new Item(text, b));
+                    out.add(new Item(text, b, false));
                     mine = text;
                 }
             }
         }
         for (int i = 0; i < node.getChildCount(); i++) {
             collect(node.getChild(i), out, screen, depth + 1, mine);
+        }
+    }
+
+    /** Chụp màn hình (đã giấu bản dịch) rồi nhận dạng chữ trong ảnh. */
+    private void scanImage(int id) {
+        if (Build.VERSION.SDK_INT < 30) return;
+        if (shotBusy) { schedule(400); return; }
+        shotBusy = true;
+        // Chờ 1 nhịp cho lớp bản dịch biến mất hẳn khỏi màn hình rồi mới chụp.
+        main.postDelayed(() -> {
+            try {
+                takeScreenshot(Display.DEFAULT_DISPLAY, shotExec, new TakeScreenshotCallback() {
+                    @Override
+                    public void onSuccess(ScreenshotResult result) {
+                        Bitmap bmp = null;
+                        try (HardwareBuffer hb = result.getHardwareBuffer()) {
+                            Bitmap hw = Bitmap.wrapHardwareBuffer(hb, result.getColorSpace());
+                            if (hw != null) {
+                                bmp = hw.copy(Bitmap.Config.ARGB_8888, false);
+                                hw.recycle();
+                            }
+                        } catch (Exception ignored) {}
+                        final Bitmap shot = bmp;
+                        main.post(() -> onShot(id, shot));
+                    }
+
+                    @Override
+                    public void onFailure(int errorCode) {
+                        main.post(() -> {
+                            shotBusy = false;
+                            // Bị giới hạn tần suất chụp: thử lại chút nữa.
+                            if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && id == scanId) {
+                                schedule(400);
+                            }
+                        });
+                    }
+                });
+            } catch (Exception e) {
+                shotBusy = false;
+            }
+        }, 80);
+    }
+
+    private void onShot(int id, Bitmap shot) {
+        if (shot == null || id != scanId || !enabled || !imageMode) {
+            shotBusy = false;
+            if (shot != null) shot.recycle();
+            return;
+        }
+        if (ocr == null) ocr = new OcrHelper();
+        final Rect bubbleRect = bubbleRect();
+        final List<Item> texts = textItems;
+        ocr.recognize(shot, blocks -> {
+            shotBusy = false;
+            if (id != scanId) return;   // màn hình đã đổi trong lúc nhận dạng
+            List<Item> found = new ArrayList<>();
+            for (OcrHelper.Block b : blocks) {
+                if (b.bounds.width() < 12 || b.bounds.height() < 8) continue;
+                if (Rect.intersects(b.bounds, bubbleRect)) continue;       // chữ trên nút của app
+                if (coveredByText(b.bounds, texts)) continue;              // chữ thường đã dịch rồi
+                if (!Translator.worthTranslating(b.text)) continue;
+                found.add(new Item(b.text, b.bounds, true));
+            }
+            imageItems = found;
+            requestTranslations(found);
+            draw();
+        });
+    }
+
+    private static boolean coveredByText(Rect r, List<Item> texts) {
+        long area = (long) r.width() * r.height();
+        for (Item t : texts) {
+            Rect x = new Rect();
+            if (x.setIntersect(r, t.bounds) && (long) x.width() * x.height() * 2 > area) return true;
+        }
+        return false;
+    }
+
+    // ---------------------------------------------------------------- dịch
+
+    private void requestTranslations(List<Item> items) {
+        for (Item it : items) {
+            if (cache.get(it.text) == null && pending.add(it.text)) {
+                final String text = it.text;
+                pool.execute(() -> {
+                    Translator.Result r = Translator.translate(text);
+                    pending.remove(text);
+                    if (r != null) {
+                        cache.put(text, r.text == null ? "" : r.text);
+                        main.post(() -> {
+                            // Có bản dịch mới: vẽ lại (gộp nhiều lần thành một).
+                            main.removeCallbacks(redraw);
+                            main.postDelayed(redraw, 120);
+                        });
+                    }
+                });
+            }
         }
     }
 
@@ -214,36 +323,47 @@ public class TranslateService extends AccessibilityService {
         int[] origin = new int[2];
         overlay.getLocationOnScreen(origin);
         float density = getResources().getDisplayMetrics().density;
+        for (Item it : textItems) addLabel(it, origin, density);
+        for (Item it : imageItems) addLabel(it, origin, density);
+    }
 
-        for (Item it : current) {
-            String vi = cache.get(it.text);
-            if (vi == null || vi.isEmpty()) continue;
+    private void addLabel(Item it, int[] origin, float density) {
+        String vi = cache.get(it.text);
+        if (vi == null || vi.isEmpty()) return;
 
-            TextView tv = new TextView(this);
-            tv.setText(vi);
-            tv.setTextColor(Color.rgb(20, 20, 20));
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            int pad = (int) (2 * density);
-            tv.setPadding(pad, 0, pad, 0);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.argb(242, 255, 250, 205));   // vàng nhạt, hơi trong
-            bg.setCornerRadius(4 * density);
+        TextView tv = new TextView(this);
+        tv.setText(vi);
+        tv.setTextColor(Color.rgb(20, 20, 20));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        int pad = (int) (2 * density);
+        tv.setPadding(pad, 0, pad, 0);
+        GradientDrawable bg = new GradientDrawable();
+        if (it.fromImage) {
+            // Chữ trong ảnh: nền trắng đặc để che hẳn chữ gốc trong khung thoại.
+            bg.setColor(Color.argb(250, 255, 255, 255));
+            bg.setStroke(1, Color.argb(140, 30, 111, 232));
+            tv.setGravity(Gravity.CENTER);
+        } else {
+            bg.setColor(Color.argb(242, 255, 250, 205));   // vàng nhạt
             bg.setStroke(1, Color.argb(120, 200, 150, 0));
-            tv.setBackground(bg);
-
-            int w = it.bounds.width();
-            int h = Math.max(it.bounds.height(), (int) (16 * density));
-            if (Build.VERSION.SDK_INT >= 26) {
-                tv.setAutoSizeTextTypeUniformWithConfiguration(7, 16, 1, TypedValue.COMPLEX_UNIT_SP);
-            }
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
-            lp.leftMargin = it.bounds.left - origin[0];
-            lp.topMargin = it.bounds.top - origin[1];
-            overlay.addView(tv, lp);
         }
+        bg.setCornerRadius(4 * density);
+        tv.setBackground(bg);
+
+        int w = Math.max(it.bounds.width(), (int) (40 * density));
+        int h = Math.max(it.bounds.height(), (int) (16 * density));
+        if (Build.VERSION.SDK_INT >= 26) {
+            tv.setAutoSizeTextTypeUniformWithConfiguration(7, it.fromImage ? 20 : 16, 1,
+                    TypedValue.COMPLEX_UNIT_SP);
+        }
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
+        lp.leftMargin = it.bounds.left - origin[0];
+        lp.topMargin = it.bounds.top - origin[1];
+        overlay.addView(tv, lp);
     }
 
     private void clearOverlay() {
+        scanId++;   // kết quả của lần quét đang chạy (nếu có) không còn đúng chỗ nữa
         main.removeCallbacks(redraw);
         if (overlay != null) overlay.removeAllViews();
     }
@@ -252,6 +372,13 @@ public class TranslateService extends AccessibilityService {
         DisplayMetrics dm = new DisplayMetrics();
         wm.getDefaultDisplay().getRealMetrics(dm);
         return new Rect(0, 0, dm.widthPixels, dm.heightPixels);
+    }
+
+    private Rect bubbleRect() {
+        int[] p = new int[2];
+        bubbles.getLocationOnScreen(p);
+        int m = (int) (8 * getResources().getDisplayMetrics().density);
+        return new Rect(p[0] - m, p[1] - m, p[0] + bubbles.getWidth() + m, p[1] + bubbles.getHeight() + m);
     }
 
     // ---------------------------------------------------------------- cửa sổ nổi
@@ -274,20 +401,31 @@ public class TranslateService extends AccessibilityService {
         wm.addView(overlay, lp);
     }
 
-    /** Nút tròn nhỏ "VI": bấm để bật/tắt dịch, kéo để dời chỗ. */
-    @SuppressLint("ClickableViewAccessibility")
-    private void addBubble() {
+    /**
+     * Hai nút tròn nổi:
+     *  - "VI": bấm = tạm dừng/tiếp tục dịch; GIỮ LÂU = tắt hẳn app.
+     *  - "ẢNH": bấm = bật/tắt dịch chữ trong ảnh (truyện tranh).
+     * Kéo nút nào cũng dời được cả cụm.
+     */
+    private void addBubbles() {
         float d = getResources().getDisplayMetrics().density;
         int size = (int) (44 * d);
-        bubble = new TextView(this);
-        bubble.setGravity(Gravity.CENTER);
-        bubble.setTextColor(Color.WHITE);
-        bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        bubble.setText("VI");
-        updateBubble();
+
+        bubbles = new LinearLayout(this);
+        bubbles.setOrientation(LinearLayout.VERTICAL);
+
+        btnVi = makeButton();
+        btnImg = makeButton();
+        btnImg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(size, size);
+        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(size, size);
+        l2.topMargin = (int) (8 * d);
+        bubbles.addView(btnVi, l1);
+        bubbles.addView(btnImg, l2);
+        updateButtons();
 
         bubbleLp = new WindowManager.LayoutParams(
-                size, size,
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
@@ -296,7 +434,23 @@ public class TranslateService extends AccessibilityService {
         bubbleLp.x = p.getInt("bx", 0);
         bubbleLp.y = p.getInt("by", (int) (200 * d));
 
-        bubble.setOnTouchListener(new View.OnTouchListener() {
+        attachTouch(btnVi, this::togglePause, true);
+        attachTouch(btnImg, this::toggleImageMode, false);
+        wm.addView(bubbles, bubbleLp);
+    }
+
+    private TextView makeButton() {
+        TextView b = new TextView(this);
+        b.setGravity(Gravity.CENTER);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        return b;
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private void attachTouch(View v, Runnable onTap, boolean longPressTurnsOff) {
+        final float d = getResources().getDisplayMetrics().density;
+        v.setOnTouchListener(new View.OnTouchListener() {
             float downX, downY;
             int startX, startY;
             boolean moved, longPressed;
@@ -304,13 +458,12 @@ public class TranslateService extends AccessibilityService {
             // Giữ lâu nút VI = tắt hẳn app (dịch vụ Trợ năng tự tắt, không chạy ngầm nữa).
             final Runnable longPress = () -> {
                 longPressed = true;
-                android.widget.Toast.makeText(TranslateService.this,
-                        "Đã tắt Dịch Màn Hình", android.widget.Toast.LENGTH_SHORT).show();
+                Toast.makeText(TranslateService.this, "Đã tắt Dịch Màn Hình", Toast.LENGTH_SHORT).show();
                 disableSelf();
             };
 
             @Override
-            public boolean onTouch(View v, MotionEvent e) {
+            public boolean onTouch(View view, MotionEvent e) {
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         downX = e.getRawX();
@@ -319,7 +472,7 @@ public class TranslateService extends AccessibilityService {
                         startY = bubbleLp.y;
                         moved = false;
                         longPressed = false;
-                        main.postDelayed(longPress, 900);
+                        if (longPressTurnsOff) main.postDelayed(longPress, 900);
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
@@ -330,7 +483,7 @@ public class TranslateService extends AccessibilityService {
                         if (moved) {
                             bubbleLp.x = startX + (int) dx;
                             bubbleLp.y = startY + (int) dy;
-                            wm.updateViewLayout(bubble, bubbleLp);
+                            wm.updateViewLayout(bubbles, bubbleLp);
                         }
                         return true;
                     case MotionEvent.ACTION_CANCEL:
@@ -343,7 +496,7 @@ public class TranslateService extends AccessibilityService {
                             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                                     .putInt("bx", bubbleLp.x).putInt("by", bubbleLp.y).apply();
                         } else {
-                            toggle();
+                            onTap.run();
                         }
                         return true;
                     default:
@@ -351,21 +504,40 @@ public class TranslateService extends AccessibilityService {
                 }
             }
         });
-        wm.addView(bubble, bubbleLp);
     }
 
-    private void toggle() {
+    private void togglePause() {
         enabled = !enabled;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ENABLED, enabled).apply();
-        updateBubble();
+        updateButtons();
         if (enabled) schedule(100); else clearOverlay();
     }
 
-    private void updateBubble() {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(enabled ? Color.argb(220, 30, 111, 232) : Color.argb(160, 120, 120, 120));
-        bubble.setBackground(bg);
-        bubble.setText(enabled ? "VI" : "tắt");
+    private void toggleImageMode() {
+        if (Build.VERSION.SDK_INT < 30) {
+            Toast.makeText(this, "Dịch chữ trong ảnh cần Android 11 trở lên", Toast.LENGTH_LONG).show();
+            return;
+        }
+        imageMode = !imageMode;
+        if (imageMode && !enabled) enabled = true;
+        updateButtons();
+        Toast.makeText(this, imageMode
+                ? "Đã bật dịch chữ trong ảnh (truyện tranh)"
+                : "Đã tắt dịch chữ trong ảnh", Toast.LENGTH_SHORT).show();
+        clearOverlay();
+        schedule(150);
+    }
+
+    private void updateButtons() {
+        btnVi.setBackground(circle(enabled ? Color.argb(220, 30, 111, 232) : Color.argb(160, 120, 120, 120)));
+        btnVi.setText(enabled ? "VI" : "dừng");
+        btnImg.setBackground(circle(imageMode ? Color.argb(220, 230, 120, 20) : Color.argb(150, 120, 120, 120)));
+        btnImg.setText("ẢNH");
+    }
+
+    private static GradientDrawable circle(int color) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(color);
+        return g;
     }
 }

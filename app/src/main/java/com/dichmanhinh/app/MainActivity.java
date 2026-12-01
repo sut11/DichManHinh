@@ -45,8 +45,11 @@ public class MainActivity extends Activity {
                         + "Nếu nút bật bị mờ hoặc báo \"Cài đặt bị hạn chế\": bấm nút \"Thông tin ứng dụng\" → "
                         + "bấm dấu ⋮ ở góc trên → \"Cho phép cài đặt bị hạn chế\", rồi làm lại bước 1.\n\n"
                         + "Khi đang dùng: bấm nút tròn \"VI\" để tạm dừng/tiếp tục dịch, kéo để dời chỗ nút, GIỮ LÂU để tắt hẳn app (không chạy ngầm, không tốn pin). Muốn bật lại nhanh: bật \"Phím tắt dành cho Dịch Màn Hình\" trong Trợ năng.\n\n"
+                        + "Đọc truyện tranh: bấm nút \"ẢNH\" (chuyển màu cam) để dịch cả chữ nằm trong hình. "
+                        + "Chế độ này tốn pin hơn, đọc xong thì bấm lại để tắt. Cần Android 11 trở lên. "
+                        + "Ảnh được nhận dạng chữ ngay trên máy, chỉ có chữ được gửi đi dịch.\n\n"
                         + "Lưu ý: chữ trên màn hình được gửi tới Google Dịch để dịch. App không đọc ô nhập liệu và mật khẩu. "
-                        + "Chữ nằm trong hình ảnh hoặc trong game thường không dịch được.",
+                        + "Chữ trong hình ảnh: dùng nút \"ẢNH\".",
                 15, false));
 
         Button open = new Button(this);
